@@ -1435,11 +1435,10 @@ function WhereItWorks({ onLocationSet, currentLocation }: { onLocationSet: (loc:
 function AssessorTab({ address, selectedCity }: { address: string; selectedCity: CityConfig }) {
   const isShelby = selectedCity.id === 'memphis';
 
-  // Build Shelby County Assessor search URL from address
+  // Shelby County Assessor of Property (new site, Nov 2026). The search form does not
+  // accept a pre-filled address in the URL, so we open the search page and show the values to type.
   function buildAssessorUrl() {
-    if (!address) return 'https://www.assessormelvinburgess.com/propertySearch';
-    const clean = address.trim();
-    return `https://www.assessormelvinburgess.com/propertySearch?searchText=${encodeURIComponent(clean)}`;
+    return 'https://www.assessor.shelbycountytn.gov/propertySearch';
   }
 
   // Parse address — street number + first word of street name only (same rule as warrants)
@@ -1451,11 +1450,9 @@ function AssessorTab({ address, selectedCity }: { address: string; selectedCity:
     return 'https://www.shelbycountytrustee.com/103/Tax-Look-Up';
   }
 
-  // Build Register of Deeds GIS URL
+  // Register of Deeds ReGIS map. Its search box does not accept a pre-filled address in the URL.
   function buildDeedsUrl() {
-    if (!address) return 'https://gis.register.shelby.tn.us/';
-    const clean = address.trim();
-    return `https://gis.register.shelby.tn.us/?search=${encodeURIComponent(clean)}`;
+    return 'https://gis.register.shelby.tn.us/';
   }
 
   const cardStyle: React.CSSProperties = {
@@ -1509,11 +1506,18 @@ function AssessorTab({ address, selectedCity }: { address: string; selectedCity:
             <p style={{ fontSize: 12, color: '#94a3b8', margin: '0 0 12px' }}>
               Owner name · Appraised value · Assessed value · Parcel ID · Last sale date
             </p>
+            {address && (
+              <div style={{ background: 'rgba(34,211,238,0.1)', border: '1px solid rgba(34,211,238,0.3)', borderRadius: 8, padding: '10px 12px', marginBottom: 12 }}>
+                <p style={{ fontSize: 11, color: '#22d3ee', fontWeight: 700, margin: '0 0 6px', textTransform: 'uppercase', letterSpacing: 1 }}>Enter these values on the Assessor site:</p>
+                <p style={{ fontSize: 13, color: '#f1f5f9', margin: '0 0 4px' }}>Street Number: <strong>{streetNum}</strong></p>
+                <p style={{ fontSize: 13, color: '#f1f5f9', margin: 0 }}>Street Name: <strong>{streetName}</strong></p>
+              </div>
+            )}
             <button
               style={{ ...btnStyle, background: 'linear-gradient(135deg,#0ea5e9,#0284c7)', color: 'white' }}
               onClick={() => window.open(buildAssessorUrl(), '_blank')}
             >
-              🔍 Search Assessor Records →
+              🔍 Open Assessor Search →
             </button>
           </div>
 
@@ -1548,6 +1552,12 @@ function AssessorTab({ address, selectedCity }: { address: string; selectedCity:
             <p style={{ fontSize: 12, color: '#94a3b8', margin: '0 0 12px' }}>
               Deeds · Mortgages · Aerial view · Surrounding parcels · Sales data
             </p>
+            {address && (
+              <div style={{ background: 'rgba(167,139,250,0.1)', border: '1px solid rgba(167,139,250,0.3)', borderRadius: 8, padding: '10px 12px', marginBottom: 12 }}>
+                <p style={{ fontSize: 11, color: '#a78bfa', fontWeight: 700, margin: '0 0 6px', textTransform: 'uppercase', letterSpacing: 1 }}>Enter this on the Register of Deeds site:</p>
+                <p style={{ fontSize: 13, color: '#f1f5f9', margin: 0 }}>Search By Address: <strong>{streetNum} {streetName}</strong></p>
+              </div>
+            )}
             <button
               style={{ ...btnStyle, background: 'linear-gradient(135deg,#7c3aed,#5b21b6)', color: 'white' }}
               onClick={() => window.open(buildDeedsUrl(), '_blank')}
@@ -1559,7 +1569,7 @@ function AssessorTab({ address, selectedCity }: { address: string; selectedCity:
           {/* Quick tip */}
           <div style={{ ...cardStyle, borderColor: 'rgba(34,211,238,0.1)', background: 'rgba(34,211,238,0.04)' }}>
             <p style={{ fontSize: 11, color: '#64748b', margin: 0, lineHeight: 1.6 }}>
-              💡 <strong style={{ color: '#94a3b8' }}>Pro tip:</strong> For warrants, use street name only (no number/direction). For Assessor, use the full address as entered above.
+              💡 <strong style={{ color: '#94a3b8' }}>Pro tip:</strong> For warrants, use street name only (no number/direction). For the Assessor and Register, use street number and street name only (no direction or suffix like St, Ave, Cv).
             </p>
           </div>
         </>
