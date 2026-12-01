@@ -1,173 +1,227 @@
 /**
  * app/api/crimes/route.ts
  *
- * Geocodes the address via ArcGIS World Geocoder, then queries the
- * Memphis MPD Public Safety Incidents ESRI layer for offenses within
- * a half-mile radius over the previous 14 days.
+ * Reported offenses near an address (or a lat/lng).
  *
- * Correct layer (from v5.7.3 script):
- * MPD_Public_Safety_Incidents/FeatureServer/0
+ *   GET /api/crimes?address=4128 Weymouth
+ *   GET /api/crimes?lat=35.1689&lng=-89.9231
+ *   Optional: &days=14 (1–365)  &radius=0.5 (miles, 0.1–3)  &suffix=Memphis, TN
+ *
+ * Runs on the server so the phone never talks to ESRI directly
+ * (no CORS problems, no ad-blocker problems).
+ *
+ * The date window is applied here in code, not with ESRI's `time=` parameter,
+ * because the MPD layer is not time-enabled and silently ignores `time=` —
+ * which is why the old route returned six months of records instead of 14 days.
  */
 
 import { NextRequest, NextResponse } from "next/server";
 
+export const dynamic = "force-dynamic";
+
 const GEOCODE_URL =
- "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates";
+  "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates";
 
 const MPD_QUERY_URL =
- "https://services2.arcgis.com/saWmpKJIUAjyyNVc/arcgis/rest/services/MPD_Public_Safety_Incidents/FeatureServer/0/query";
+  "https://services2.arcgis.com/saWmpKJIUAjyyNVc/arcgis/rest/services/MPD_Public_Safety_Incidents/FeatureServer/0/query";
 
-const RADIUS_MILES = 0.5;
-const WINDOW_DAYS = 14;
-
-function psMeters(mi: number) {
- return mi * 1609.344;
-}
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface CrimeFeature {
- UCR_Category: string;
- UCR_Description: string;
- Street_Address: string;
- Offense_Datetime: number | null;
- Latitude: number | null;
- Longitude: number | null;
- Precinct: string;
- Ward: string;
- Crime_ID: string;
+  UCR_Category: string;
+  UCR_Description: string;
+  Street_Address: string;
+  Offense_Datetime: number | null;
+  Latitude: number | null;
+  Longitude: number | null;
+  Precinct: string;
+  Ward: string;
+  Crime_ID: string;
+  distanceMi: number | null;
 }
 
 export interface CrimesResponse {
- address: string;
- matched: string;
- center: { lat: number; lon: number };
- total: number;
- by_category: Record<string, number>;
- features: CrimeFeature[];
- date_range: { from: string; to: string };
+  address: string;
+  matched: string;
+  center: { lat: number; lon: number };
+  days: number;
+  radiusMi: number;
+  total: number;
+  by_category: Record<string, number>;
+  features: CrimeFeature[];
+  date_range: { from: string; to: string };
+  latest_offense: string | null;
+}
+
+function clamp(n: number, lo: number, hi: number) {
+  return Math.min(hi, Math.max(lo, n));
+}
+
+function distMi(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const R = 3958.8;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+async function fetchJson(url: string, ms = 12000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function GET(req: NextRequest) {
- const address = req.nextUrl.searchParams.get("address");
- if (!address) {
- return NextResponse.json(
- { error: "address param required" },
- { status: 400 }
- );
- }
+  const sp = req.nextUrl.searchParams;
+  const address = (sp.get("address") ?? "").trim();
+  const suffix = (sp.get("suffix") ?? "Memphis, TN").trim();
+  const latParam = parseFloat(sp.get("lat") ?? "");
+  const lngParam = parseFloat(sp.get("lng") ?? sp.get("lon") ?? "");
+  const days = clamp(parseInt(sp.get("days") ?? "14", 10) || 14, 1, 365);
+  const radiusMi = clamp(parseFloat(sp.get("radius") ?? "0.5") || 0.5, 0.1, 3);
 
- try {
- // ── 1. Geocode ──────────────────────────────────────────────────────
- const geoParams = new URLSearchParams({
- SingleLine: `${address}, Memphis, TN`,
- maxLocations: "1",
- outFields: "*",
- f: "pjson",
- });
+  if (!address && (isNaN(latParam) || isNaN(lngParam))) {
+    return NextResponse.json(
+      { error: "Send an address, or lat and lng." },
+      { status: 400 }
+    );
+  }
 
- const geoRes = await fetch(`${GEOCODE_URL}?${geoParams}`);
- if (!geoRes.ok) {
- return NextResponse.json(
- { error: `Geocoder HTTP ${geoRes.status}` },
- { status: 502 }
- );
- }
+  try {
+    // ── 1. Where are we? ────────────────────────────────────────────────
+    let lat = latParam;
+    let lon = lngParam;
+    let matched = address;
 
- const geoData = await geoRes.json();
- const candidate = geoData?.candidates?.[0];
- if (!candidate) {
- return NextResponse.json(
- { error: "Address not found by geocoder" },
- { status: 404 }
- );
- }
+    if (isNaN(lat) || isNaN(lon)) {
+      const single = /,/.test(address) ? address : `${address}, ${suffix}`;
+      const geo = await fetchJson(
+        `${GEOCODE_URL}?${new URLSearchParams({
+          SingleLine: single,
+          maxLocations: "1",
+          outFields: "Match_addr",
+          f: "json",
+        })}`
+      );
+      const c = geo?.candidates?.[0];
+      if (!c) {
+        return NextResponse.json(
+          { error: `Could not find "${address}" on the map.` },
+          { status: 404 }
+        );
+      }
+      lat = c.location.y;
+      lon = c.location.x;
+      matched = c.address ?? address;
+    }
 
- const lat: number = candidate.location.y;
- const lon: number = candidate.location.x;
- const matched: string = candidate.address ?? address;
+    // ── 2. Pull the newest incidents inside the radius ─────────────────
+    // Ordered newest-first; 1,000 records within half a mile reaches back
+    // months, so the 14-day window is always fully covered.
+    const data = await fetchJson(
+      `${MPD_QUERY_URL}?${new URLSearchParams({
+        where: "1=1",
+        geometry: `${lon},${lat}`,
+        geometryType: "esriGeometryPoint",
+        inSR: "4326",
+        spatialRel: "esriSpatialRelIntersects",
+        distance: String(radiusMi * 1609.344),
+        units: "esriSRUnit_Meter",
+        outFields:
+          "Offense_Datetime,UCR_Category,UCR_Description,Street_Address,Latitude,Longitude,Precinct,Ward,Crime_ID",
+        orderByFields: "Offense_Datetime DESC",
+        resultRecordCount: "1000",
+        returnGeometry: "false",
+        f: "json",
+      })}`,
+      15000
+    );
 
- // ── 2. Date range (last 14 days as epoch ms) ────────────────────────
- const end = Date.now();
- const start = end - WINDOW_DAYS * 24 * 60 * 60 * 1000;
- const fmtDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+    if (data?.error) {
+      const msg =
+        data.error.details?.join(" ") || data.error.message || "MPD data error";
+      return NextResponse.json({ error: msg }, { status: 502 });
+    }
 
- // ── 3. Query MPD layer ──────────────────────────────────────────────
- const crimeParams = new URLSearchParams({
- where: "1=1",
- geometry: `${lon},${lat}`,
- geometryType: "esriGeometryPoint",
- inSR: "4326",
- distance: String(psMeters(RADIUS_MILES)),
- units: "esriSRUnit_Meter",
- outFields:
- "Offense_Datetime,UCR_Category,UCR_Description,Street_Address,Latitude,Longitude,Precinct,Ward,Crime_ID",
- orderByFields: "Offense_Datetime DESC",
- resultRecordCount: "200",
- returnGeometry: "true",
- time: `${start},${end}`,
- f: "json",
- });
+    const end = Date.now();
+    const start = end - days * DAY_MS;
+    const seen = new Set<string>();
 
- const crimeRes = await fetch(`${MPD_QUERY_URL}?${crimeParams}`);
- if (!crimeRes.ok) {
- return NextResponse.json(
- { error: `MPD layer HTTP ${crimeRes.status}` },
- { status: 502 }
- );
- }
+    const all: CrimeFeature[] = (data?.features ?? []).map(
+      (f: { attributes: Record<string, unknown> }) => {
+        const a = f.attributes;
+        const fLat = typeof a.Latitude === "number" ? a.Latitude : null;
+        const fLon = typeof a.Longitude === "number" ? a.Longitude : null;
+        return {
+          UCR_Category: String(a.UCR_Category ?? "").trim(),
+          UCR_Description: String(a.UCR_Description ?? "").trim(),
+          Street_Address: String(a.Street_Address ?? "").trim(),
+          Offense_Datetime:
+            typeof a.Offense_Datetime === "number" ? a.Offense_Datetime : null,
+          Latitude: fLat,
+          Longitude: fLon,
+          Precinct: String(a.Precinct ?? ""),
+          Ward: String(a.Ward ?? ""),
+          Crime_ID: String(a.Crime_ID ?? ""),
+          distanceMi:
+            fLat !== null && fLon !== null
+              ? parseFloat(distMi(lat, lon, fLat, fLon).toFixed(2))
+              : null,
+        };
+      }
+    );
 
- const crimeData = await crimeRes.json();
+    const features = all.filter((f) => {
+      if (f.Offense_Datetime === null || f.Offense_Datetime < start) return false;
+      // One report can list the same offense twice — keep one row per report+offense.
+      const key = `${f.Crime_ID}|${f.UCR_Description}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
 
- if (crimeData.error) {
- const msg =
- crimeData.error.details?.join(" ") ??
- crimeData.error.message ??
- "ESRI layer error";
- return NextResponse.json({ error: msg }, { status: 502 });
- }
+    const by_category: Record<string, number> = {};
+    for (const f of features) {
+      const cat = f.UCR_Category || "OTHER";
+      by_category[cat] = (by_category[cat] ?? 0) + 1;
+    }
 
- const features: CrimeFeature[] = (crimeData.features ?? []).map(
- (f: { attributes: Record<string, unknown> }) => ({
- UCR_Category: String(f.attributes.UCR_Category ?? ""),
- UCR_Description: String(f.attributes.UCR_Description ?? ""),
- Street_Address: String(f.attributes.Street_Address ?? ""),
- Offense_Datetime:
- typeof f.attributes.Offense_Datetime === "number"
- ? f.attributes.Offense_Datetime
- : null,
- Latitude:
- typeof f.attributes.Latitude === "number"
- ? f.attributes.Latitude
- : null,
- Longitude:
- typeof f.attributes.Longitude === "number"
- ? f.attributes.Longitude
- : null,
- Precinct: String(f.attributes.Precinct ?? ""),
- Ward: String(f.attributes.Ward ?? ""),
- Crime_ID: String(f.attributes.Crime_ID ?? ""),
- })
- );
+    const newest = all.find((f) => f.Offense_Datetime !== null);
+    const fmt = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
- // ── 4. Tally by category ────────────────────────────────────────────
- const by_category: Record<string, number> = {};
- features.forEach((f) => {
- const cat = f.UCR_Category || "Other";
- by_category[cat] = (by_category[cat] ?? 0) + 1;
- });
+    const body: CrimesResponse = {
+      address,
+      matched,
+      center: { lat, lon },
+      days,
+      radiusMi,
+      total: features.length,
+      by_category,
+      features,
+      date_range: { from: fmt(start), to: fmt(end) },
+      latest_offense: newest?.Offense_Datetime ? fmt(newest.Offense_Datetime) : null,
+    };
 
- const response: CrimesResponse = {
- address,
- matched,
- center: { lat, lon },
- total: features.length,
- by_category,
- features,
- date_range: { from: fmtDate(start), to: fmtDate(end) },
- };
-
- return NextResponse.json(response);
- } catch (err: unknown) {
- const message = err instanceof Error ? err.message : String(err);
- return NextResponse.json({ error: message }, { status: 500 });
- }
+    return NextResponse.json(body, {
+      headers: { "Cache-Control": "s-maxage=900, stale-while-revalidate=3600" },
+    });
+  } catch (err: unknown) {
+    const msg =
+      err instanceof Error
+        ? err.name === "AbortError"
+          ? "MPD data service took too long — try again."
+          : err.message
+        : String(err);
+    return NextResponse.json({ error: msg }, { status: 502 });
+  }
 }
